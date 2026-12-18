@@ -5,6 +5,7 @@ PLATFORM_WATCHOS = watchOS Simulator,name=Apple Watch Series 11 (46mm)
 
 test:
 	swift test
+	swift test --traits default,IssueReporting
 	xcodebuild test \
 		-scheme combine-schedulers \
 		-destination platform="$(PLATFORM_IOS)"

@@ -5,7 +5,6 @@
 #endif
 #if canImport(Combine) || canImport(OpenCombineShim)
   import CombineSchedulers
-  import ConcurrencyExtras
   import XCTest
 
   final class UISchedulerTests: XCTestCase {
@@ -24,15 +23,15 @@
         XCTAssert(!Thread.isMainThread)
         UIScheduler.shared.schedule {
           XCTAssert(Thread.isMainThread)
-          worked.setValue(true)
+          worked.withLock { $0 = true }
           exp.fulfill()
         }
-        XCTAssertFalse(worked.value)
+        XCTAssertFalse(worked.withLock { $0 })
       }
 
       self.wait(for: [exp], timeout: 1)
 
-      XCTAssertTrue(worked.value)
+      XCTAssertTrue(worked.withLock { $0 })
     }
   }
 #endif

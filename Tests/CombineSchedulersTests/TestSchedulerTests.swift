@@ -5,7 +5,6 @@
 #endif
 #if canImport(Combine) || canImport(OpenCombineShim)
   import CombineSchedulers
-  import ConcurrencyExtras
   import XCTest
 
   final class CombineSchedulerTests: XCTestCase {
@@ -180,8 +179,9 @@
       XCTAssertEqual(values, [1, 42, 42, 1, 42])
     }
 
-    func testAdvanceToFarFuture() async {
-      await withMainSerialExecutor {
+    #if compiler(>=6.4)
+      @MainActor
+      func testAdvanceToFarFuture() async {
         var cancellables: Set<AnyCancellable> = []
 
         let testScheduler = DispatchQueue.test
@@ -200,10 +200,9 @@
         await testScheduler.advance(by: .seconds(1_000))
         XCTAssertEqual(tickCount, 1_002)
       }
-    }
 
-    func testDelay0Advance_Async() async {
-      await withMainSerialExecutor {
+      @MainActor
+      func testDelay0Advance_Async() async {
         var cancellables: Set<AnyCancellable> = []
 
         let scheduler = DispatchQueue.test
@@ -220,52 +219,243 @@
 
         XCTAssertEqual(value, 1)
       }
-    }
 
-    func testAsyncSleep() async throws {
-      try await withMainSerialExecutor {
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleep() async throws {
         let testScheduler = DispatchQueue.test
 
-        let task = Task {
+        var isFinished = false
+        let task = Task.immediate {
           try await testScheduler.sleep(for: .seconds(1))
+          isFinished = true
+        }
+
+        await testScheduler.advance(by: .milliseconds(500))
+        XCTAssertEqual(isFinished, false)
+
+        await testScheduler.advance(by: .milliseconds(500))
+        XCTAssertEqual(isFinished, true)
+        try await task.value
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepUntil() async throws {
+        let testScheduler = DispatchQueue.test
+
+        var isFinished = false
+        let task = Task.immediate {
+          try await testScheduler.sleep(until: testScheduler.now.advanced(by: .seconds(1)))
+          isFinished = true
         }
 
         await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(isFinished, true)
         try await task.value
       }
-    }
 
-    func testAsyncTimer() async throws {
-      await withMainSerialExecutor {
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepZero() async throws {
         let testScheduler = DispatchQueue.test
 
-        let task = Task {
-          await testScheduler.timer(interval: .seconds(1))
-            .prefix(10)
-            .reduce(into: 0) { @Sendable accum, _ in accum += 1 }
+        var isFinished = false
+        let task = Task.immediate {
+          try await testScheduler.sleep(for: .zero)
+          isFinished = true
         }
 
-        await testScheduler.advance(by: .seconds(10))
-        let count = await task.value
-        XCTAssertEqual(count, 10)
+        XCTAssertEqual(isFinished, false)
+        await testScheduler.advance()
+        XCTAssertEqual(isFinished, true)
+        try await task.value
       }
-    }
 
-    func testAsyncRun() async throws {
-      await withMainSerialExecutor {
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepRepeatedly() async throws {
         let testScheduler = DispatchQueue.test
 
-        let task = Task {
-          await testScheduler.timer(interval: .seconds(1))
-            .prefix(10)
-            .reduce(into: 0) { @Sendable accum, _ in accum += 1 }
+        var count = 0
+        let task = Task.immediate {
+          for _ in 1...1_000 {
+            try await testScheduler.sleep(for: .seconds(1))
+            count += 1
+          }
+        }
+
+        await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(count, 1)
+
+        await testScheduler.advance(by: .seconds(999))
+        XCTAssertEqual(count, 1_000)
+        try await task.value
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepInterleaved() async throws {
+        let testScheduler = DispatchQueue.test
+
+        var values: [Int] = []
+        let tasks = [3, 1, 2].map { seconds in
+          Task.immediate {
+            try await testScheduler.sleep(for: .seconds(seconds))
+            values.append(seconds)
+            try await testScheduler.sleep(for: .seconds(seconds))
+            values.append(seconds * 2)
+          }
+        }
+
+        await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(values, [1])
+
+        await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(values, [1, 2, 2])
+
+        await testScheduler.run()
+        XCTAssertEqual(values, [1, 2, 2, 3, 4, 6])
+        for task in tasks {
+          try await task.value
+        }
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepCancellation() async throws {
+        let testScheduler = DispatchQueue.test
+        let start = testScheduler.now
+
+        var isCancelled = false
+        let task = Task.immediate {
+          do {
+            try await testScheduler.sleep(for: .seconds(1))
+          } catch {
+            isCancelled = error is CancellationError
+          }
+        }
+
+        task.cancel()
+        await task.value
+        XCTAssertEqual(isCancelled, true)
+
+        await testScheduler.run()
+        XCTAssertEqual(testScheduler.now, start)
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncSleepErased() async throws {
+        let testScheduler = DispatchQueue.test
+        let scheduler = testScheduler.eraseToAnyScheduler()
+
+        var isFinished = false
+        let task = Task.immediate {
+          try await scheduler.sleep(for: .seconds(1))
+          isFinished = true
+        }
+
+        await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(isFinished, true)
+        try await task.value
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncTimer() async throws {
+        let testScheduler = DispatchQueue.test
+        let start = testScheduler.now
+
+        var instants: [DispatchQueue.SchedulerTimeType] = []
+        let task = Task.immediate {
+          for await instant in testScheduler.timer(interval: .seconds(1)) {
+            instants.append(instant)
+          }
+        }
+
+        await testScheduler.advance(by: .milliseconds(500))
+        XCTAssertEqual(instants, [])
+
+        await testScheduler.advance(by: .milliseconds(500))
+        XCTAssertEqual(instants, [start.advanced(by: .seconds(1))])
+
+        await testScheduler.advance(by: .seconds(9))
+        XCTAssertEqual(instants, (1...10).map { start.advanced(by: .seconds($0)) })
+
+        task.cancel()
+        await task.value
+        await testScheduler.advance(by: .seconds(10))
+        XCTAssertEqual(instants.count, 10)
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncTimerSleepingBetweenTicks() async throws {
+        let testScheduler = DispatchQueue.test
+
+        var values: [String] = []
+        let task = Task.immediate {
+          for await _ in testScheduler.timer(interval: .seconds(2)) {
+            values.append("tick")
+            try? await testScheduler.sleep(for: .seconds(1))
+            values.append("tock")
+          }
+        }
+
+        await testScheduler.advance(by: .seconds(2))
+        XCTAssertEqual(values, ["tick"])
+
+        await testScheduler.advance(by: .seconds(1))
+        XCTAssertEqual(values, ["tick", "tock"])
+
+        await testScheduler.advance(by: .seconds(3))
+        XCTAssertEqual(values, ["tick", "tock", "tick", "tock", "tick"])
+
+        task.cancel()
+        await task.value
+      }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncRun() async throws {
+        let testScheduler = DispatchQueue.test
+
+        var count = 0
+        var isFinished = false
+        let task = Task.immediate {
+          for await _ in testScheduler.timer(interval: .seconds(1)).prefix(10) {
+            count += 1
+          }
+          isFinished = true
         }
 
         await testScheduler.run()
-        let count = await task.value
         XCTAssertEqual(count, 10)
+        XCTAssertEqual(isFinished, true)
+        await task.value
       }
-    }
+
+      @MainActor
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func testAsyncTimerCustomIsolation() async throws {
+        let testScheduler = DispatchQueue.test
+
+        let counter = Counter()
+        let task = await counter.start(on: testScheduler)
+
+        await testScheduler.advance(by: .seconds(1))
+        var count = await counter.count
+        XCTAssertEqual(count, 1)
+
+        await testScheduler.advance(by: .seconds(999))
+        count = await counter.count
+        XCTAssertEqual(count, 1_000)
+
+        task.cancel()
+        await task.value
+      }
+    #endif
 
     func testNowIsAdvanced() {
       let testScheduler = DispatchQueue.test
@@ -281,4 +471,20 @@
       XCTAssertEqual(testScheduler.now, start.advanced(by: .seconds(2)))
     }
   }
+
+  #if compiler(>=6.4)
+    private actor Counter {
+      var count = 0
+
+      @available(iOS 26, macOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+      func start(on scheduler: TestSchedulerOf<DispatchQueue>) -> Task<Void, Never> {
+        Task.immediate {
+          for await _ in scheduler.timer(interval: .seconds(1)) {
+            self.assertIsolated()
+            self.count += 1
+          }
+        }
+      }
+    }
+  #endif
 #endif

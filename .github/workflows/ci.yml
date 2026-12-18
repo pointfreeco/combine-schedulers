@@ -29,8 +29,14 @@ jobs:
         config: ['debug', 'release']
         swift:
           - '6.3'
+          - '6.4'
+        traits:
+          - name: default
+            flags: ''
+          - name: IssueReporting
+            flags: --traits default,IssueReporting
     container: swift:${{ matrix.swift }}
     steps:
       - uses: actions/checkout@v5
-      - name: Run tests
-        run: swift test -c ${{ matrix.config }}
+      - name: "Run tests, traits: ${{ matrix.traits.name }}"
+        run: swift test -c ${{ matrix.config }} ${{ matrix.traits.flags }}

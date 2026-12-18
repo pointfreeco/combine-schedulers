@@ -1,4 +1,4 @@
-#if compiler(>=5.4)
+#if IssueReporting && DEBUG
   #if canImport(Combine)
     import Combine
     import CombineSchedulers

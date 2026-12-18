@@ -17,13 +17,16 @@ let package = Package(
     )
   ],
   traits: [
-    Trait(
+    .trait(
+      name: "IssueReporting",
+      description: "Support for 'UnimplementedScheduler', which reports an issue when it is used."
+    ),
+    .trait(
       name: "OpenCombineSchedulers",
       description: "Support for Combine on non-Apple platforms using OpenCombine."
-    )
+    ),
   ],
   dependencies: [
-    .package(url: "https://github.com/pointfreeco/swift-concurrency-extras", from: "1.0.0"),
     .package(url: "https://github.com/pointfreeco/xctest-dynamic-overlay", from: "1.13.0"),
     .package(url: "https://github.com/OpenCombine/OpenCombine.git", from: "0.14.0"),
   ],
@@ -31,8 +34,11 @@ let package = Package(
     .target(
       name: "CombineSchedulers",
       dependencies: [
-        .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
-        .product(name: "IssueReporting", package: "xctest-dynamic-overlay"),
+        .product(
+          name: "IssueReporting",
+          package: "xctest-dynamic-overlay",
+          condition: .when(traits: ["IssueReporting"])
+        ),
         .product(
           name: "OpenCombineShim",
           package: "OpenCombine",

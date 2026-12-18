@@ -312,6 +312,17 @@ self.apiClient.fetchEpisode()
 
 A scheduler that causes a test to fail if it is used.
 
+> [!IMPORTANT]
+> `UnimplementedScheduler` is only available when the `IssueReporting` package trait is enabled:
+>
+> ```swift
+> .package(
+>   url: "https://github.com/pointfreeco/combine-schedulers",
+>   from: "1.0.0",
+>   traits: ["IssueReporting"]
+> )
+> ```
+
 This scheduler can provide an additional layer of certainty that a tested code path does not require the use of a scheduler.
 
 As a view model becomes more complex, only some of its logic may require a scheduler. When writing unit tests for any logic that does _not_ require a scheduler, one should provide an unimplemented scheduler, instead. This documents, directly in the test, that the feature does not use a scheduler. If it did, or ever does in the future, the test will fail.
@@ -389,7 +400,34 @@ try await scheduler.sleep(for: .seconds(1))
 for await instant in scheduler.timer(interval: .seconds(1)) {
   ...
 }
-``` 
+```
+
+These tools suspend and resume on the isolation of the caller, and so when used with a `TestScheduler` they can be tested deterministically, without yielding or sleeping. Start the work with `Task.immediate` so that it is suspended on the scheduler before time is advanced, and then `await` advancing the scheduler, which suspends until the work it resumes has run to its next suspension point:
+
+```swift
+@MainActor
+@Test func timer() async {
+  let scheduler = DispatchQueue.test
+  var count = 0
+
+  let task = Task.immediate {
+    for await _ in scheduler.timer(interval: .seconds(1)) {
+      count += 1
+    }
+  }
+
+  await scheduler.advance(by: .seconds(1))
+  #expect(count == 1)
+
+  await scheduler.advance(by: .seconds(4))
+  #expect(count == 5)
+
+  task.cancel()
+}
+```
+
+> [!NOTE]
+> Asynchronously advancing a test scheduler requires Swift 6.4, and deterministic testing requires that the work under test is actor-isolated.
 
 ### `Publishers.Timer`
 

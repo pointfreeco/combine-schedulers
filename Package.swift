@@ -17,13 +17,16 @@ let package = Package(
     )
   ],
   traits: [
-    Trait(
+    .trait(
+      name: "IssueReporting",
+      description: "Support for 'UnimplementedScheduler', which reports an issue when it is used."
+    ),
+    .trait(
       name: "OpenCombineSchedulers",
       description: "Support for Combine on non-Apple platforms using OpenCombine."
-    )
+    ),
   ],
   dependencies: [
-    .package(url: "https://github.com/pointfreeco/swift-concurrency-extras", from: "1.0.0"),
     .package(url: "https://github.com/pointfreeco/swift-issue-reporting", from: "2.1.0"),
     .package(url: "https://github.com/OpenCombine/OpenCombine.git", from: "0.14.0"),
   ],
@@ -31,8 +34,11 @@ let package = Package(
     .target(
       name: "CombineSchedulers",
       dependencies: [
-        .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
-        .product(name: "IssueReporting", package: "swift-issue-reporting"),
+        .product(
+          name: "IssueReporting",
+          package: "swift-issue-reporting",
+          condition: .when(traits: ["IssueReporting"])
+        ),
         .product(
           name: "OpenCombineShim",
           package: "OpenCombine",
@@ -64,5 +70,6 @@ for target in package.targets {
     .enableUpcomingFeature("InferIsolatedConformances"),
     .enableUpcomingFeature("InternalImportsByDefault"),
     .enableUpcomingFeature("MemberImportVisibility"),
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
   ])
 }

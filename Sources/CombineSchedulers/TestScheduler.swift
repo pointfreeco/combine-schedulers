@@ -4,7 +4,6 @@
   public import OpenCombineShim
 #endif
 #if canImport(Combine) || canImport(OpenCombineShim)
-  import ConcurrencyExtras
   public import Foundation
 
   /// A scheduler whose current time and execution can be controlled in a deterministic manner.
@@ -72,20 +71,19 @@
   /// operations.
   ///
   public final class TestScheduler<SchedulerTimeType: Strideable, SchedulerOptions>:
-    Scheduler, @unchecked Sendable
+    Scheduler, Sendable
   where SchedulerTimeType.Stride: SchedulerTimeIntervalConvertible {
 
-    private var lastSequence: UInt = 0
-    private let lock = NSRecursiveLock()
-    public let minimumTolerance: SchedulerTimeType.Stride = .zero
-    public private(set) var now: SchedulerTimeType
-    private var scheduled: [(sequence: UInt, date: SchedulerTimeType, action: () -> Void)] = []
+    public var minimumTolerance: SchedulerTimeType.Stride { .zero }
+    public var now: SchedulerTimeType { self.state.withLock { $0.now } }
+
+    private let state: LockIsolated<State>
 
     /// Creates a test scheduler with the given date.
     ///
     /// - Parameter now: The current date of the test scheduler.
-    public init(now: SchedulerTimeType) {
-      self.now = now
+    public init(now: sending SchedulerTimeType) {
+      self.state = LockIsolated(State(now: now))
     }
 
     /// Advances the scheduler by the given stride.
@@ -93,76 +91,89 @@
     /// - Parameter duration: A stride. By default this argument is `.zero`, which does not advance
     ///   the scheduler's time but does cause the scheduler to execute any units of work that are
     ///   waiting to be performed for right now.
+    #if compiler(<6.4)
+      @available(
+        *,
+        noasync,
+        message: "Advancing a test scheduler from an asynchronous context requires Swift 6.4."
+      )
+    #endif
     public func advance(by duration: SchedulerTimeType.Stride = .zero) {
       self.advance(to: self.now.advanced(by: duration))
     }
 
-    /// Advances the scheduler by the given stride.
-    ///
-    /// - Parameter duration: A stride. By default this argument is `.zero`, which does not advance
-    ///   the scheduler's time but does cause the scheduler to execute any units of work that are
-    ///   waiting to be performed for right now.
-    @MainActor
-    public func advance(by duration: SchedulerTimeType.Stride = .zero) async {
-      await self.advance(to: self.now.advanced(by: duration))
-    }
+    #if compiler(>=6.4)
+      /// Advances the scheduler by the given stride, suspending until any tasks resumed along the
+      /// way have run to their next suspension point.
+      ///
+      /// Tasks suspended by the library's concurrency tools, `Scheduler.sleep(for:)` and
+      /// `Scheduler.timer(interval:)`, are resumed on their own isolation, and the scheduler waits
+      /// for each of them before performing any more work. This means time can be advanced
+      /// deterministically, without yielding, as long as those tasks are actor-isolated and have
+      /// started suspending before the scheduler is advanced, _e.g._ by using `Task.immediate`:
+      ///
+      /// ```swift
+      /// @MainActor
+      /// @Test func timer() async {
+      ///   let scheduler = DispatchQueue.test
+      ///   var count = 0
+      ///
+      ///   let task = Task.immediate {
+      ///     for await _ in scheduler.timer(interval: .seconds(1)) {
+      ///       count += 1
+      ///     }
+      ///   }
+      ///
+      ///   await scheduler.advance(by: .seconds(3))
+      ///   #expect(count == 3)
+      ///
+      ///   task.cancel()
+      /// }
+      /// ```
+      ///
+      /// - Parameter duration: A stride. By default this argument is `.zero`, which does not
+      ///   advance the scheduler's time but does cause the scheduler to execute any units of work
+      ///   that are waiting to be performed for right now.
+      public func advance(by duration: SchedulerTimeType.Stride = .zero) async {
+        await self.advance(to: self.now.advanced(by: duration))
+      }
+    #endif
 
     /// Advances the scheduler to the given instant.
     ///
     /// - Parameter instant: An instant in time to advance to.
+    #if compiler(<6.4)
+      @available(
+        *,
+        noasync,
+        message: "Advancing a test scheduler from an asynchronous context requires Swift 6.4."
+      )
+    #endif
     public func advance(to instant: SchedulerTimeType) {
-      while self.lock.sync(operation: { self.now }) <= instant {
-        self.lock.lock()
-        self.scheduled.sort { ($0.date, $0.sequence) < ($1.date, $1.sequence) }
-
-        guard
-          let next = self.scheduled.first,
-          instant >= next.date
-        else {
-          self.now = instant
-          self.lock.unlock()
-          return
-        }
-
-        self.now = next.date
-        self.scheduled.removeFirst()
-        self.lock.unlock()
-        next.action()
+      while let work = self.next(until: instant) {
+        work.action()
       }
     }
 
-    /// Advances the scheduler to the given instant.
-    ///
-    /// - Parameter instant: An instant in time to advance to.
-    @MainActor
-    public func advance(to instant: SchedulerTimeType) async {
-      while self.lock.sync(operation: { self.now }) <= instant {
-        await Task.megaYield()
-        let `return` = { () -> Bool in
-          self.lock.lock()
-          self.scheduled.sort { ($0.date, $0.sequence) < ($1.date, $1.sequence) }
-
-          guard
-            let next = self.scheduled.first,
-            instant >= next.date
-          else {
-            self.now = instant
-            self.lock.unlock()
-            return true
+    #if compiler(>=6.4)
+      /// Advances the scheduler to the given instant, suspending until any tasks resumed along the
+      /// way have run to their next suspension point.
+      ///
+      /// - Parameter instant: An instant in time to advance to.
+      public func advance(to instant: SchedulerTimeType) async {
+        while let work = self.next(until: instant) {
+          for sleep in Sleep.resumed(by: work.action) {
+            if let isolation = sleep.isolation {
+              await isolation.run { _ in
+                await sleep.wake()
+              }
+            } else {
+              await sleep.wake()
+            }
           }
-
-          self.now = next.date
-          self.scheduled.removeFirst()
-          self.lock.unlock()
-          next.action()
-          return false
-        }()
-
-        if `return` {
-          return
         }
       }
-    }
+    #endif
 
     /// Runs the scheduler until it has no scheduled items left.
     ///
@@ -194,19 +205,28 @@
     ///
     /// scheduler.run() // Prints 3 times and completes.
     /// ```
+    #if compiler(<6.4)
+      @available(
+        *,
+        noasync,
+        message: "Running a test scheduler from an asynchronous context requires Swift 6.4."
+      )
+    #endif
     public func run() {
-      while let date = self.lock.sync(operation: { self.scheduled.first?.date }) {
-        self.advance(by: self.lock.sync { self.now.distance(to: date) })
+      while let date = self.state.withLock({ $0.scheduled.first?.date }) {
+        self.advance(to: date)
       }
     }
 
-    @MainActor
-    public func run() async {
-      await Task.megaYield()
-      while let date = self.lock.sync(operation: { self.scheduled.first?.date }) {
-        await self.advance(by: self.lock.sync { self.now.distance(to: date) })
+    #if compiler(>=6.4)
+      /// Runs the scheduler until it has no scheduled items left, suspending until any tasks
+      /// resumed along the way have run to their next suspension point.
+      public func run() async {
+        while let date = self.state.withLock({ $0.scheduled.first?.date }) {
+          await self.advance(to: date)
+        }
       }
-    }
+    #endif
 
     public func schedule(
       after date: SchedulerTimeType,
@@ -215,22 +235,20 @@
       options _: SchedulerOptions?,
       _ action: @escaping () -> Void
     ) -> any Cancellable {
-      let sequence = self.lock.sync { self.nextSequence() }
+      let sequence = self.state.withLock { $0.nextSequence() }
 
       func scheduleAction(for date: SchedulerTimeType) -> () -> Void {
         return { [weak self] in
           let nextDate = date.advanced(by: interval)
-          self?.lock.sync {
-            self?.scheduled.append((sequence, nextDate, scheduleAction(for: nextDate)))
-          }
+          self?.insert(scheduleAction(for: nextDate), at: nextDate, sequence: sequence)
           action()
         }
       }
 
-      self.lock.sync { self.scheduled.append((sequence, date, scheduleAction(for: date))) }
+      self.insert(scheduleAction(for: date), at: date, sequence: sequence)
 
       return AnyCancellable { [weak self] in
-        self?.lock.sync { self?.scheduled.removeAll(where: { $0.sequence == sequence }) }
+        _ = self?.state.withLock { $0.cancel(sequence: sequence) }
       }
     }
 
@@ -240,16 +258,115 @@
       options _: SchedulerOptions?,
       _ action: @escaping () -> Void
     ) {
-      self.lock.sync { self.scheduled.append((self.nextSequence(), date, action)) }
+      self.insert(action, at: date)
     }
 
     public func schedule(options _: SchedulerOptions?, _ action: @escaping () -> Void) {
-      self.lock.sync { self.scheduled.append((self.nextSequence(), self.now, action)) }
+      self.insert(action)
     }
 
-    private func nextSequence() -> UInt {
-      self.lastSequence += 1
-      return self.lastSequence
+    private func insert(
+      _ action: @escaping () -> Void,
+      at date: SchedulerTimeType? = nil,
+      sequence: UInt? = nil
+    ) {
+      let date = UncheckedSendable(wrappedValue: date)
+      let action = UncheckedSendable(wrappedValue: action)
+      self.state.withLock {
+        $0.scheduled.append(
+          State.Work(
+            sequence: sequence ?? $0.nextSequence(),
+            date: date.wrappedValue ?? $0.now,
+            action: action.wrappedValue
+          )
+        )
+      }
+    }
+
+    private func next(until instant: SchedulerTimeType) -> State.Work? {
+      let instant = UncheckedSendable(wrappedValue: instant)
+      return self.state.withLock { $0.next(until: instant.wrappedValue) }
+    }
+
+    private struct State {
+      var lastSequence: UInt = 0
+      var now: SchedulerTimeType
+      var scheduled: [Work] = []
+
+      struct Work {
+        let sequence: UInt
+        let date: SchedulerTimeType
+        let action: () -> Void
+      }
+
+      mutating func nextSequence() -> UInt {
+        self.lastSequence += 1
+        return self.lastSequence
+      }
+
+      mutating func next(until instant: SchedulerTimeType) -> Work? {
+        guard self.now <= instant else { return nil }
+        self.scheduled.sort { ($0.date, $0.sequence) < ($1.date, $1.sequence) }
+        guard
+          let next = self.scheduled.first,
+          instant >= next.date
+        else {
+          self.now = instant
+          return nil
+        }
+        self.now = next.date
+        return self.scheduled.removeFirst()
+      }
+
+      mutating func cancel(sequence: UInt) -> [Work] {
+        let cancelled = self.scheduled.filter { $0.sequence == sequence }
+        self.scheduled.removeAll { $0.sequence == sequence }
+        return cancelled
+      }
+    }
+  }
+
+  struct Sleep: Sendable {
+    let isolation: (any Actor)?
+    let resumeTask: @Sendable (Acknowledgement?) -> Void
+
+    @TaskLocal private static var resumed: LockIsolated<[Sleep]?>?
+
+    func resume() {
+      let isResumedByTestScheduler =
+        Self.resumed?.withLock { sleeps in
+          guard sleeps != nil else { return false }
+          sleeps?.append(self)
+          return true
+        } ?? false
+      if !isResumedByTestScheduler {
+        self.resumeTask(nil)
+      }
+    }
+
+    static func resumed(by action: () -> Void) -> [Sleep] {
+      let resumed = LockIsolated<[Sleep]?>([])
+      Self.$resumed.withValue(resumed, operation: action)
+      return resumed.withLock { sleeps in
+        defer { sleeps = nil }
+        return sleeps ?? []
+      }
+    }
+
+    func wake() async {
+      await withCheckedContinuation { continuation in
+        self.resumeTask(Acknowledgement(continuation: continuation))
+      }
+    }
+  }
+
+  struct Acknowledgement: Sendable {
+    let continuation: CheckedContinuation<Void, Never>
+  }
+
+  extension Actor {
+    fileprivate func run(operation: @Sendable (isolated Self) async -> Void) async {
+      await operation(self)
     }
   }
 
