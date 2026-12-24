@@ -42,7 +42,7 @@
       os_unfair_lock_unlock(self)
     }
   }
-#else
+#elseif !os(Windows)
   import Foundation
   #if canImport(CoreFoundation)
     import CoreFoundation
